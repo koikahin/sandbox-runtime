@@ -172,6 +172,13 @@ srt --debug curl https://example.com
 
 # Specify custom settings file
 srt --settings /path/to/srt-settings.json npm install
+
+# Every command logs denied accesses to an automatically-created temporary
+# JSONL file and prints its location
+srt npm install
+
+# Choose the log path explicitly
+srt --denial-log-file /tmp/npm-denials.jsonl -- npm install
 ```
 
 The settings file is optional — with no file at `~/.srt-settings.json`, `srt`
@@ -455,6 +462,7 @@ srt --settings /path/to/srt-settings.json <command>
 
 Uses an **allow-only pattern** - all network access is denied by default.
 
+- `network.mode` - Select network handling: `"filtered"` (the default when omitted) enforces the domain policy through SRT's proxies, while `"unrestricted"` uses the host network directly. A session initialized in unrestricted mode starts no proxy. Unrestricted commands skip SRT proxy environment injection, network namespaces and Unix socket restrictions. Proxy settings inherited from the parent environment can still apply. The other `network` fields remain required for a stable settings-file shape but are ignored. Filesystem restrictions remain active. Changing the session mode requires `reset()` + `initialize()`. For mixed use, initialize in filtered mode and pass `{ network: { ...config.network, mode: "unrestricted" } }` as the third argument of `wrapWithSandbox()` or `wrapWithSandboxArgv()` for a trusted launch. That command and its descendants bypass all domain rules and prompts, including explicit denies. Other commands keep using the shared proxy. A session initialized without a proxy cannot enable filtering for one command. Credential mode `"mask"` is incompatible with unrestricted networking because substitution occurs in SRT's proxy; mode `"deny"` remains available. Unrestricted mode is available on macOS and Linux.
 - `network.allowedDomains` - Array of allowed domains (supports wildcards like `*.example.com`). Empty array = no network access. An optional `:port` suffix (`api.example.com:443`, `*.example.com:8443`) restricts an entry to that destination port; entries without a port match any port.
   - IPv6 literals must be bracketed, RFC 3986-style: `[::1]`, `[2001:db8::1]:443`. An unbracketed multi-colon entry is rejected as ambiguous (`2001:db8::1:443` is itself a valid address).
 - `network.deniedDomains` - Array of denied domains (checked first, takes precedence over allowedDomains). Same `:port` suffix, and a bare `*` (or `*:22`) is accepted for deny-all.
@@ -634,6 +642,26 @@ Examples:
 - `filesystem.default` - `"deny"` or `"allow"`, falling back to the top-level `default`: whether a path that no list names is writable. Reads are allowed either way. With `"allow"` (macOS and Linux), `denyRead` and `denyWrite` apply and the mandatory deny paths do not, so list what must stay as it is, such as the embedder's own settings, or the folder of a socket whose server runs what it is sent. On macOS a `denyWrite` path also holds through a linked folder. `filesystem.disabled: true` is unchanged and still ignores every list, and `disabled: false` wins over `"allow"`.
 
 ### Common Configuration Recipes
+
+**Filesystem restrictions with unrestricted network** (macOS and Linux):
+
+```json
+{
+  "network": {
+    "mode": "unrestricted",
+    "allowedDomains": [],
+    "deniedDomains": []
+  },
+  "filesystem": {
+    "denyRead": ["/Users"],
+    "allowRead": ["."],
+    "allowWrite": [".", "/tmp"],
+    "denyWrite": [".env"]
+  }
+}
+```
+
+This bypasses all SRT network enforcement while retaining the filesystem policy and violation monitoring. On Linux, use `/home` instead of `/Users` when denying user directories.
 
 **Restrict only the network** (macOS):
 
@@ -1323,6 +1351,21 @@ When a sandboxed process attempts to access a restricted resource:
 2. **Logs the violation** (platform-specific mechanisms)
 3. **Notifies the user** (in Claude Code, this triggers a permission prompt)
 
+The CLI always persists the violations SRT detects as newline-delimited JSON. By default it creates a private directory under the operating system's temporary-file location and prints the resulting log path. The OS may clean up that directory automatically. Use `--denial-log-file <path>` when the log needs a specific or durable location:
+
+```bash
+srt --settings .srt-settings.json -- npm test
+srt --settings .srt-settings.json --denial-log-file /tmp/npm-denials.jsonl -- npm test
+```
+
+The file is newline-delimited JSON, with one record per denial, making it suitable for later grouping into read/write path trees:
+
+```json
+{"timestamp":"2026-08-05T12:34:56.789Z","command":"npm test","denial":"deny file-read-data /Users/example/.config/tool"}
+```
+
+Configured `ignoreViolations` patterns and SRT's built-in noise exclusions are applied before records reach this log.
+
 **macOS**: The sandbox runtime taps into macOS's system sandbox violation log store. This provides real-time notifications with detailed information about what was attempted and why it was blocked. This is the same mechanism Claude Code uses for violation detection.
 
 ```bash
@@ -1330,7 +1373,7 @@ When a sandboxed process attempts to access a restricted resource:
 log stream --predicate 'process == "sandbox-exec"' --style syslog
 ```
 
-**Linux**: Bubblewrap doesn't provide built-in violation reporting. Use `strace` to trace system calls and identify blocked operations:
+**Linux**: When monitoring is enabled, SRT's seccomp observer reports denied write-intent calls. Bubblewrap does not expose equivalent denied-read events, so use `strace` when read-denial tracing is required:
 
 ```bash
 # Trace all denied operations

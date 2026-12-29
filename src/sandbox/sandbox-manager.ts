@@ -165,7 +165,7 @@ import {
   stripDomainPatternPort,
 } from './domain-pattern.js'
 import type { ChildProcess } from 'node:child_process'
-import type { DirectLookup, ResolvedParentProxy } from './parent-proxy.js'
+import type { DirectLookup } from './parent-proxy.js'
 import {
   createResolvedAddressGuard,
   isResolvedAddressDenied,
@@ -196,7 +196,7 @@ let httpProxyServer: ReturnType<typeof createHttpProxyServer> | undefined
 let socksProxyServer: SocksProxyWrapper | undefined
 let muxProxyServer: MuxProxyServer | undefined
 let managerContext: HostNetworkManagerContext | undefined
-let initializationPromise: Promise<HostNetworkManagerContext> | undefined
+let initializationPromise: Promise<void> | undefined
 // The initialize() in flight, from its first step: a profile grant refresh
 // can hold it for minutes before initializationPromise exists. reset()
 // moves the generation on, which cancels it.
@@ -210,7 +210,6 @@ let cleanupRegistered = false
 let ownInstallLogged = false
 let logMonitorShutdown: (() => void) | undefined
 let linuxMonitor: LinuxViolationMonitor | undefined
-let parentProxy: ResolvedParentProxy | undefined
 /** Read live through {@link directLookup}, so a config update applies to the next dial. */
 let resolvedAddressGuard: ResolvedAddressGuard = createResolvedAddressGuard()
 let mitmCA: MitmCA | undefined
@@ -1046,6 +1045,14 @@ async function startMuxProxyServer(
   sandboxAskCallback: SandboxAskCallback | undefined,
   portRange: readonly [number, number] | undefined,
 ): Promise<number> {
+  // Capture the upstream proxy once. The child gets SRT's proxy URLs.
+  const parentProxy = resolveParentProxy(config?.network.parentProxy)
+  if (parentProxy) {
+    logForDebugging(
+      `Parent proxy configured: http=${redactUrl(parentProxy.httpUrl)} ` +
+        `https=${redactUrl(parentProxy.httpsUrl)}`,
+    )
+  }
   const injectCredentials = buildCredentialInjector()
   const injectBodyCredentials = buildBodyCredentialInjector()
   const filterRequest = config?.network.filterRequest
@@ -1323,20 +1330,19 @@ async function initializeSteps(
   config = runtimeConfig
   configInstalls++
 
-  // Resolve parent/upstream proxy from config or HTTP_PROXY env before we
-  // start our own listeners (which will later shadow those vars in the child).
-  parentProxy = resolveParentProxy(runtimeConfig.network.parentProxy)
-  if (parentProxy) {
-    logForDebugging(
-      `Parent proxy configured: http=${redactUrl(parentProxy.httpUrl)} ` +
-        `https=${redactUrl(parentProxy.httpsUrl)}`,
-    )
+  const networkUnrestricted = runtimeConfig.network.mode === 'unrestricted'
+  if (networkUnrestricted && getPlatform() === 'windows') {
+    config = undefined
+    throw new Error('network.mode="unrestricted" is not supported on Windows')
   }
-  resolvedAddressGuard = createResolvedAddressGuard(runtimeConfig.network)
+
+  const proxyConfig = networkUnrestricted ? undefined : runtimeConfig.network
+  resolvedAddressGuard = createResolvedAddressGuard(proxyConfig)
 
   // Load TLS-termination CA if configured. Throws on unreadable/non-PEM —
   // tlsTerminate is explicit opt-in, so a bad config is a hard error.
-  if (runtimeConfig.network.tlsTerminate && runtimeConfig.network.mitmProxy) {
+  const tlsTerminate = proxyConfig?.tlsTerminate
+  if (tlsTerminate && proxyConfig?.mitmProxy) {
     throw new Error(
       'network.tlsTerminate and network.mitmProxy are mutually exclusive',
     )
@@ -1345,7 +1351,7 @@ async function initializeSteps(
   // sandbox is set up; what to try next is the caller's decision.
   let mxcSdk: MxcSdk | undefined
   if (getPlatform() === 'windows' && runtimeConfig.windows?.backend === 'mxc') {
-    if (runtimeConfig.network.tlsTerminate) {
+    if (tlsTerminate) {
       throw new WindowsSandboxError(
         'backend_unsupported',
         'network.tlsTerminate is not supported on the mxc backend',
@@ -1356,14 +1362,13 @@ async function initializeSteps(
   }
   // Before any CA, proxy or sandbox is set up: a runtime that cannot
   // terminate TLS in-process fails here, not on each tunnel.
-  if (runtimeConfig.network.tlsTerminate) assertTlsTerminationSupported()
+  if (tlsTerminate) assertTlsTerminationSupported()
   // On Windows with tlsTerminate and no explicit caCertPath/caKeyPath,
   // defer CA creation until the Windows block below has resolved
   // srt-win and fetched user status — the persistent CA is
   // generated-if-absent under windowsStateDir()/ca and
   // trusted in the sandbox user's Root store, then loaded here.
   // Explicit paths (or non-Windows) go straight to createMitmCA.
-  const tlsTerminate = runtimeConfig.network.tlsTerminate
   const useWindowsPersistentCa =
     getPlatform() === 'windows' &&
     tlsTerminate !== undefined &&
@@ -1831,8 +1836,13 @@ async function initializeSteps(
     }
   }
 
-  // Initialize network infrastructure
   initializationPromise = (async () => {
+    if (networkUnrestricted) {
+      logForDebugging(
+        'Network mode is unrestricted; skipping proxy infrastructure',
+      )
+      return
+    }
     try {
       // On Windows the WFP loopback permit covers a fixed port
       // range, so the proxies must bind inside it. Other platforms
@@ -1901,14 +1911,12 @@ async function initializeSteps(
         stopIfReset()
       }
 
-      const context: HostNetworkManagerContext = {
+      managerContext = {
         httpProxyPort,
         socksProxyPort,
         linuxBridge,
       }
-      managerContext = context
       logForDebugging('Network infrastructure initialized')
-      return context
     } catch (error) {
       // Clear state on error so initialization can be retried
       initializationPromise = undefined
@@ -2585,7 +2593,7 @@ function windowsLoopbackModeChanged(
 }
 
 function getNetworkRestrictionConfig(): NetworkRestrictionConfig {
-  if (!config) {
+  if (!config || config.network.mode === 'unrestricted') {
     return {}
   }
 
@@ -2608,8 +2616,49 @@ function getAllowUnixSockets(): string[] | undefined {
   return config?.network?.allowUnixSockets
 }
 
-function getAllowAllUnixSockets(): boolean | undefined {
-  return config?.network?.allowAllUnixSockets
+function hasMaskedCredentials(credentials?: CredentialsConfig): boolean {
+  return !!(
+    credentials?.envVars?.some(entry => entry.mode === 'mask') ||
+    credentials?.files?.some(entry => entry.mode === 'mask')
+  )
+}
+
+/** A filtered session can omit the proxy for one launch. The reverse
+ * requires starting proxy infrastructure, which only initialize() does. */
+function isNetworkUnrestricted(
+  customConfig?: Partial<SandboxRuntimeConfig>,
+): boolean {
+  const sessionMode = config?.network.mode
+  const commandMode = customConfig?.network?.mode
+  if (sessionMode === 'unrestricted' && commandMode === 'filtered') {
+    throw new Error(
+      'A session-wide unrestricted network has no proxy. ' +
+        'Call reset() and initialize() in filtered mode first.',
+    )
+  }
+  if ((commandMode ?? sessionMode) !== 'unrestricted') return false
+  if (!config) {
+    throw new Error(
+      'Initialize the sandbox before opting out of network filtering.',
+    )
+  }
+  if (
+    hasMaskedCredentials(config.credentials) ||
+    hasMaskedCredentials(customConfig?.credentials)
+  ) {
+    throw new Error(
+      'Credential masking is incompatible with network.mode="unrestricted"',
+    )
+  }
+  return true
+}
+
+function assertFilteredWindowsNetwork(
+  customConfig?: Partial<SandboxRuntimeConfig>,
+): void {
+  if (isNetworkUnrestricted(customConfig)) {
+    throw new Error('network.mode="unrestricted" is not supported on Windows')
+  }
 }
 
 function getAllowLocalBinding(): boolean | undefined {
@@ -2626,10 +2675,6 @@ function getIgnoreViolations(): Record<string, string[]> | undefined {
 
 function getEnableWeakerNestedSandbox(): boolean | undefined {
   return config?.enableWeakerNestedSandbox
-}
-
-function getEnableWeakerNetworkIsolation(): boolean | undefined {
-  return config?.enableWeakerNetworkIsolation
 }
 
 function getAllowAppleEvents(): boolean | undefined {
@@ -2842,6 +2887,12 @@ async function wrapWithSandboxOnce(
   const platform = getPlatform()
   const commandId = options?.commandId
   registerCommandText(command, options)
+  const networkUnrestricted = isNetworkUnrestricted(customConfig)
+  // An empty allowlist still uses the proxy and denies outbound requests.
+  const needsNetworkRestriction =
+    !networkUnrestricted &&
+    (customConfig?.network?.allowedDomains !== undefined ||
+      config?.network?.allowedDomains !== undefined)
   const startedWith = config
   const startedAt = configInstalls
   const startedIn = workingDirectory()
@@ -2972,11 +3023,11 @@ async function wrapWithSandboxOnce(
     // (NODE_EXTRA_CA_CERTS etc.) must be readable by the child, even if their
     // paths fall under a user-configured denyRead or credential entry.
     const ownAllowWithinDeny: string[] = []
-    if (mitmCA) {
+    if (needsNetworkRestriction && mitmCA) {
       ownAllowWithinDeny.push(mitmCA.certPath, mitmCA.trustBundlePath)
     }
     // Likewise the JVM proxy agent jar JAVA_TOOL_OPTIONS points at.
-    if (javaAgentJarPath) {
+    if (needsNetworkRestriction && javaAgentJarPath) {
       ownAllowWithinDeny.push(javaAgentJarPath)
     }
     expandedAllowRead.push(...ownAllowWithinDeny)
@@ -3018,27 +3069,7 @@ async function wrapWithSandboxOnce(
   // Nothing below walks, and what it waits for is not this thread.
   walkEnded()
 
-  // Check if network config is specified - this determines if we need network restrictions
-  // Network restriction is needed when:
-  // 1. customConfig has network.allowedDomains defined (even if empty array = block all)
-  // 2. OR config has network.allowedDomains defined (even if empty array = block all)
-  // An empty allowedDomains array means "no domains allowed" = block all network access
-  const hasNetworkConfig =
-    customConfig?.network?.allowedDomains !== undefined ||
-    config?.network?.allowedDomains !== undefined
-
-  // Network RESTRICTION is needed whenever network config is specified
-  // This includes empty allowedDomains which means "block all network"
-  const needsNetworkRestriction = hasNetworkConfig
-
-  // Network PROXY is needed whenever network config is specified
-  // Even with empty allowedDomains, we route through proxy so that:
-  // 1. updateConfig() can enable network access for already-running processes
-  // 2. The proxy blocks all requests when allowlist is empty
-  const needsNetworkProxy = hasNetworkConfig
-
-  // Wait for network initialization only if proxy is actually needed
-  if (needsNetworkProxy) {
+  if (needsNetworkRestriction) {
     await waitForNetworkInitialization()
   }
 
@@ -3074,6 +3105,15 @@ async function wrapWithSandboxOnce(
     customConfig?.allowNestedUserNamespaces ?? config?.allowNestedUserNamespaces
 
   const gitSafeDirectories = getGitSafeDirectories(customConfig)
+  const proxyOptions = needsNetworkRestriction
+    ? {
+        httpProxyPort: getProxyPort(),
+        socksProxyPort: getSocksProxyPort(),
+        proxyAuthToken,
+        caCertPath: mitmCA?.trustBundlePath,
+        javaAgentJarPath,
+      }
+    : {}
 
   switch (platform) {
     case 'macos':
@@ -3082,12 +3122,7 @@ async function wrapWithSandboxOnce(
         command,
         commandId,
         needsNetworkRestriction,
-        // Only pass proxy ports if proxy is running (when there are domains to filter)
-        httpProxyPort: needsNetworkProxy ? getProxyPort() : undefined,
-        socksProxyPort: needsNetworkProxy ? getSocksProxyPort() : undefined,
-        proxyAuthToken: needsNetworkProxy ? proxyAuthToken : undefined,
-        caCertPath: mitmCA?.trustBundlePath,
-        javaAgentJarPath: needsNetworkProxy ? javaAgentJarPath : undefined,
+        ...proxyOptions,
         readConfig,
         writeConfig,
         unsetEnvVars: credentialRestrictions.unsetEnvVars,
@@ -3095,7 +3130,7 @@ async function wrapWithSandboxOnce(
         maskedFileBinds: credentialRestrictions.maskedFileBinds,
         degradeToDenyPaths: credentialRestrictions.degradeToDenyPaths,
         allowUnixSockets: getAllowUnixSockets(),
-        allowAllUnixSockets: getAllowAllUnixSockets(),
+        allowAllUnixSockets: config?.network.allowAllUnixSockets,
         allowLocalBinding: getAllowLocalBinding(),
         allowLocalPorts: config?.network?.allowLocalPorts,
         allowMachLookup: getAllowMachLookup(),
@@ -3103,7 +3138,9 @@ async function wrapWithSandboxOnce(
         allowPty,
         allowGitConfig: getAllowGitConfig(),
         gitSafeDirectories,
-        enableWeakerNetworkIsolation: getEnableWeakerNetworkIsolation(),
+        // Direct TLS clients need trustd for certificate verification.
+        enableWeakerNetworkIsolation:
+          networkUnrestricted || config?.enableWeakerNetworkIsolation,
         allowAppleEvents: getAllowAppleEvents(),
         allowByDefault: allowsByDefault(),
         binShell,
@@ -3114,22 +3151,13 @@ async function wrapWithSandboxOnce(
         command,
         commandId,
         needsNetworkRestriction,
-        // Only pass socket paths if proxy is running (when there are domains to filter)
-        httpSocketPath: needsNetworkProxy
+        ...proxyOptions,
+        httpSocketPath: needsNetworkRestriction
           ? getLinuxHttpSocketPath()
           : undefined,
-        socksSocketPath: needsNetworkProxy
+        socksSocketPath: needsNetworkRestriction
           ? getLinuxSocksSocketPath()
           : undefined,
-        httpProxyPort: needsNetworkProxy
-          ? managerContext?.httpProxyPort
-          : undefined,
-        socksProxyPort: needsNetworkProxy
-          ? managerContext?.socksProxyPort
-          : undefined,
-        proxyAuthToken: needsNetworkProxy ? proxyAuthToken : undefined,
-        caCertPath: mitmCA?.trustBundlePath,
-        javaAgentJarPath: needsNetworkProxy ? javaAgentJarPath : undefined,
         readConfig,
         writeConfig,
         unsetEnvVars: credentialRestrictions.unsetEnvVars,
@@ -3138,7 +3166,8 @@ async function wrapWithSandboxOnce(
         maskedFileStoreDir: credentialRestrictions.maskedFileStoreDir,
         enableWeakerNestedSandbox: getEnableWeakerNestedSandbox(),
         allowNestedUserNamespaces,
-        allowAllUnixSockets: getAllowAllUnixSockets(),
+        allowAllUnixSockets:
+          networkUnrestricted || config?.network.allowAllUnixSockets,
         binShell,
         ripgrepConfig: getRipgrepConfig(),
         mandatoryDenySearchDepth: getMandatoryDenySearchDepth(),
@@ -3206,6 +3235,7 @@ async function wrapWithSandboxArgv(
   const platform = getPlatform()
 
   if (platform === 'windows') {
+    assertFilteredWindowsNetwork(customConfig)
     // The MXC SDK starts the process itself, so there is no argv for
     // the caller to spawn.
     if (windowsMxcState) {
@@ -3497,6 +3527,7 @@ async function spawnSandboxed(
     )
   }
   const { customConfig, cwd } = options
+  assertFilteredWindowsNetwork(customConfig)
   if (customConfig?.network?.allowLocalBinding === true) {
     assertMxcSessionConfig({ network: customConfig.network })
   }
@@ -3601,6 +3632,16 @@ function getConfig(): SandboxRuntimeConfig | undefined {
  */
 function updateConfig(newConfig: SandboxRuntimeConfig): void {
   if (
+    config !== undefined &&
+    (config.network.mode ?? 'filtered') !==
+      (newConfig.network.mode ?? 'filtered')
+  ) {
+    throw new Error(
+      'network.mode is session-wide because it controls proxy ' +
+        'infrastructure. Call reset() and initialize() to change it.',
+    )
+  }
+  if (
     getPlatform() === 'windows' &&
     config &&
     !sameWindowsStampSet(newConfig)
@@ -3631,7 +3672,9 @@ function updateConfig(newConfig: SandboxRuntimeConfig): void {
   }
   // Built before anything is swapped, so a malformed range leaves the
   // previous config fully in effect.
-  const nextGuard = createResolvedAddressGuard(newConfig.network)
+  const nextGuard = createResolvedAddressGuard(
+    newConfig.network.mode === 'unrestricted' ? undefined : newConfig.network,
+  )
   // Deep clone the config to avoid mutations. structuredClone cannot clone
   // functions, so pull the callbacks out, clone the rest, and put them back —
   // a function reference is immutable in the sense that matters here.
@@ -3641,11 +3684,6 @@ function updateConfig(newConfig: SandboxRuntimeConfig): void {
   config.network.ruleCallbacks = ruleCallbacks
   configInstalls++
   resolvedAddressGuard = nextGuard
-  // Re-resolve parent proxy so hot-reload picks up changes. Note: the proxy
-  // servers capture `parentProxy` by value at creation, so changes here take
-  // effect only on re-initialize. This keeps the state consistent for the
-  // next initialize() call.
-  parentProxy = resolveParentProxy(newConfig.network.parentProxy)
   logForDebugging('Sandbox configuration updated')
 }
 
@@ -3896,7 +3934,6 @@ async function reset(): Promise<void> {
   socksProxyServer = undefined
   managerContext = undefined
   initializationPromise = undefined
-  parentProxy = undefined
   resolvedAddressGuard = createResolvedAddressGuard()
   mitmCA = undefined
   javaAgentJarPath = undefined

@@ -7,6 +7,7 @@ import type { SandboxRuntimeConfig } from './sandbox/sandbox-config.js'
 import { spawn, type ChildProcess } from 'child_process'
 import { logForDebugging } from './utils/debug.js'
 import { loadConfig, loadConfigFromString } from './utils/config-loader.js'
+import { createCliDenialLog } from './utils/cli-denial-log.js'
 import * as readline from 'readline'
 import * as fs from 'fs'
 import * as net from 'net'
@@ -355,6 +356,10 @@ async function main(): Promise<void> {
         'protocol; give srt a dedicated read-only end — see the README)',
       parseControlFd,
     )
+    .option(
+      '--denial-log-file <path>',
+      'write sandbox denials to this JSON Lines file (default: an OS-managed temporary file)',
+    )
     .allowUnknownOption()
     .action(
       async (
@@ -364,8 +369,10 @@ async function main(): Promise<void> {
           settings?: string
           c?: string
           controlFd?: number
+          denialLogFile?: string
         },
       ) => {
+        const denialLog = createCliDenialLog()
         try {
           // Enable debug logging if requested. logForDebugging() reads
           // SRT_DEBUG (not DEBUG, to avoid clashing with the npm `debug`
@@ -512,13 +519,14 @@ async function main(): Promise<void> {
           // Initialize sandbox with config
           logForDebugging('Initializing sandbox...')
           try {
-            await SandboxManager.initialize(runtimeConfig)
+            await SandboxManager.initialize(runtimeConfig, undefined, true)
           } catch (err) {
             // The library's own handler resets on the same signal, which
             // cancels initialize(): the interrupt is the reason to report.
             interrupted.signal.throwIfAborted()
             throw err
           }
+          await denialLog.start(options.denialLogFile)
 
           // Read config updates only now. The stream has been waiting
           // unread, so nothing the caller wrote meanwhile is lost, and an
@@ -581,7 +589,7 @@ async function main(): Promise<void> {
             console.error(
               'Error: No command specified. Use -c <command> or provide command arguments.',
             )
-            process.exit(1)
+            return denialLog.exit(1)
           }
 
           logForDebugging(
@@ -596,26 +604,21 @@ async function main(): Promise<void> {
             code: number | null,
             signal: NodeJS.Signals | null,
           ): void {
-            // Clean up bwrap mount point artifacts before exiting.
-            // On Linux, bwrap creates empty files on the host when protecting
-            // non-existent deny paths. This removes them.
-            SandboxManager.cleanupAfterCommand()
-
             if (controlChannelFailed) {
               // srt killed the command over a dead control channel, so the
               // status it died with is not the run's result.
-              process.exit(1)
+              return void denialLog.exit(1)
             }
 
             if (signal) {
               if (signal === 'SIGINT' || signal === 'SIGTERM') {
-                process.exit(0)
+                return void denialLog.exit(0)
               } else {
                 console.error(`Process killed by signal: ${signal}`)
-                process.exit(1)
+                return void denialLog.exit(1)
               }
             }
-            process.exit(code ?? 0)
+            void denialLog.exit(code ?? 0)
           }
 
           // Wrap the command with sandbox restrictions. On Windows
@@ -676,7 +679,7 @@ async function main(): Promise<void> {
                 console.error(
                   `Failed to execute command: ${error instanceof Error ? error.message : String(error)}`,
                 )
-                process.exit(1)
+                void denialLog.exit(1)
               })
           } else if (process.platform === 'win32') {
             // env carries the proxy vars the sandboxed child must inherit.
@@ -696,7 +699,7 @@ async function main(): Promise<void> {
             spawned.on('exit', onCommandExit)
             spawned.on('error', error => {
               console.error(`Failed to execute command: ${error.message}`)
-              process.exit(1)
+              void denialLog.exit(1)
             })
           } else {
             // The wrap can take seconds over a large tree.
@@ -715,7 +718,7 @@ async function main(): Promise<void> {
             spawned.on('exit', onCommandExit)
             spawned.on('error', error => {
               console.error(`Failed to execute command: ${error.message}`)
-              process.exit(1)
+              void denialLog.exit(1)
             })
           }
 
@@ -731,7 +734,7 @@ async function main(): Promise<void> {
           console.error(
             `Error: ${error instanceof Error ? error.message : String(error)}`,
           )
-          process.exit(1)
+          return denialLog.exit(1)
         }
       },
     )
