@@ -462,7 +462,7 @@ srt --settings /path/to/srt-settings.json <command>
 
 Uses an **allow-only pattern** - all network access is denied by default.
 
-- `network.mode` - Select network handling: `"filtered"` (the default when omitted) enforces the domain policy through SRT's proxies, while `"unrestricted"` uses the host network directly. A session initialized in unrestricted mode starts no proxy. Unrestricted commands skip SRT proxy environment injection, network namespaces and Unix socket restrictions. Proxy settings inherited from the parent environment can still apply. The other `network` fields remain required for a stable settings-file shape but are ignored. Filesystem restrictions remain active. Changing the session mode requires `reset()` + `initialize()`. For mixed use, initialize in filtered mode and pass `{ network: { ...config.network, mode: "unrestricted" } }` as the third argument of `wrapWithSandbox()` or `wrapWithSandboxArgv()` for a trusted launch. That command and its descendants bypass all domain rules and prompts, including explicit denies. Other commands keep using the shared proxy. A session initialized without a proxy cannot enable filtering for one command. Credential mode `"mask"` is incompatible with unrestricted networking because substitution occurs in SRT's proxy; mode `"deny"` remains available. Unrestricted mode is available on macOS and Linux.
+- `network.mode` defaults to `"filtered"`. On macOS and Linux, `"unrestricted"` lets a command and its descendants use the host network and Unix sockets directly, bypassing SRT's domain rules and prompts. The filesystem policy still applies. Clients can use proxy settings inherited from the parent environment. Credential masking requires filtered networking.
 - `network.allowedDomains` - Array of allowed domains (supports wildcards like `*.example.com`). Empty array = no network access. An optional `:port` suffix (`api.example.com:443`, `*.example.com:8443`) restricts an entry to that destination port; entries without a port match any port.
   - IPv6 literals must be bracketed, RFC 3986-style: `[::1]`, `[2001:db8::1]:443`. An unbracketed multi-colon entry is rejected as ambiguous (`2001:db8::1:443` is itself a valid address).
 - `network.deniedDomains` - Array of denied domains (checked first, takes precedence over allowedDomains). Same `:port` suffix, and a bare `*` (or `*:22`) is accepted for deny-all.
@@ -661,7 +661,7 @@ Examples:
 }
 ```
 
-This bypasses all SRT network enforcement while retaining the filesystem policy and violation monitoring. On Linux, use `/home` instead of `/Users` when denying user directories.
+The shared proxy starts normally. To override the mode for one command, pass `{ network: { ...config.network, mode: "unrestricted" } }` as the third argument of `wrapWithSandbox()` or `wrapWithSandboxArgv()`. Use `"filtered"` to route one command through the proxy. Changing the default with `updateConfig()` affects future launches.
 
 **Restrict only the network** (macOS):
 

@@ -1624,9 +1624,9 @@ export function wrapCommandWithSandboxMacOS(
       `TMPDIR=${tempFolder}`,
       'TMUX=',
       `TMUX_TMPDIR=${tempFolder}`,
+      // Node's fetch reads the proxy variables only with this set.
+      'NODE_USE_ENV_PROXY=1',
     )
-    // Node's fetch reads the proxy variables only with this set.
-    if (needsNetworkRestriction) proxyEnvArgs.push('NODE_USE_ENV_PROXY=1')
   }
 
   // JAVA_TOOL_OPTIONS carries two things for JVMs in the sandbox:

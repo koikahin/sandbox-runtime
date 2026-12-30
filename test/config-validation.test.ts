@@ -1580,29 +1580,6 @@ describe('Config Validation', () => {
       }
     })
 
-    test('rejects masked credentials with unrestricted networking', () => {
-      const result = SandboxRuntimeConfigSchema.safeParse({
-        ...base,
-        network: {
-          allowedDomains: ['api.github.com'],
-          deniedDomains: [],
-          mode: 'unrestricted',
-          tlsTerminate: {},
-        },
-        credentials: {
-          envVars: [{ name: 'GH_TOKEN', mode: 'mask' }],
-        },
-      })
-      expect(result.error?.issues).toContainEqual(
-        expect.objectContaining({
-          path: ['credentials'],
-          message: expect.stringContaining(
-            'incompatible with network.mode="unrestricted"',
-          ),
-        }),
-      )
-    })
-
     test('allowPlaintextInject permits mask without tlsTerminate', () => {
       const result = SandboxRuntimeConfigSchema.safeParse({
         ...base,

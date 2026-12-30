@@ -761,12 +761,8 @@ export const NetworkConfigSchema = z.object({
     .enum(['filtered', 'unrestricted'])
     .optional()
     .describe(
-      'Select network handling. "filtered" (the default) enforces the domain policy through ' +
-        'SRT proxies. "unrestricted" uses the host network ' +
-        'directly: no SRT proxy environment variables are injected, and Unix ' +
-        'sockets are not blocked. allowedDomains/deniedDomains and other proxy settings are ignored. ' +
-        'Filesystem restrictions remain enforced. On macOS and Linux, a filtered session can ' +
-        'run an unrestricted command. A session initialized in unrestricted mode starts no proxy.',
+      'On macOS and Linux, "unrestricted" lets the command use the host network directly. ' +
+        'The default, "filtered", routes requests through the shared proxy.',
     ),
   allowedDomains: z
     .array(domainPortPatternSchema)
@@ -1677,27 +1673,29 @@ export const SandboxRuntimeConfigSchema = z
       }
     }
 
+    if (hasMasked && cfg.network.mode === 'unrestricted') {
+      return refuse(
+        ['credentials'],
+        'Credential masking is incompatible with network.mode="unrestricted" because substitution requires the proxy.',
+      )
+    }
+
     // Masked credentials require the TLS-terminated proxy path so the real
     // value is only sent to a cert-verified upstream. allowPlaintextInject
     // is the explicit escape hatch.
-    if (!hasMasked) return
-    if (cfg.network.mode === 'unrestricted') {
-      refuse(
-        ['credentials'],
-        'Credential masking is incompatible with network.mode="unrestricted" because ' +
-          'sentinel substitution runs in the SRT proxy. Use credential mode ' +
-          '"deny", or enable network enforcement.',
-      )
-    } else if (
+    if (
+      hasMasked &&
       cfg.network.tlsTerminate === undefined &&
       !creds.allowPlaintextInject
     ) {
-      refuse(
-        ['credentials'],
-        'Credential masking requires network.tlsTerminate so substitution ' +
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['credentials'],
+        message:
+          'Credential masking requires network.tlsTerminate so substitution ' +
           'runs only over a verified TLS connection. Enable tlsTerminate, or ' +
           'set credentials.allowPlaintextInject to opt out (not recommended).',
-      )
+      })
     }
   })
 
