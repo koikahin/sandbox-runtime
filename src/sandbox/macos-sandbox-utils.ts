@@ -9,6 +9,7 @@ import {
   type MacOSLogSentinels,
 } from './macos-log-sentinels.js'
 import { logForDebugging } from '../utils/debug.js'
+import { defaultDenialLogDirectory } from '../utils/denial-log.js'
 import { whichSync } from '../utils/which.js'
 import { buildJavaToolOptions } from './java-proxy-agent.js'
 import { resolveSymlinkedDenyPath } from './linux-sandbox-utils.js'
@@ -101,7 +102,7 @@ export interface MacOSSandboxParams {
 }
 
 /**
- * The mandatory write denies (no filesystem scanning). Each name appears
+ * The mandatory write denies (no filesystem scanning). Each project name appears
  * twice: once as the path in the cwd, and once as a pattern for the same
  * name anywhere beneath it, which macOS matches via a regex.
  *
@@ -115,7 +116,11 @@ export function macGetMandatoryDenyEntries(
   allowGitConfig = false,
 ): PathEntry[] {
   const cwd = normalizePathForSandbox(process.cwd(), { literal: true })
-  const entries: PathEntry[] = []
+  // Protect the host's logs even before the first denial creates the
+  // directory. Resolve the parent too, since TMPDIR often starts with /var.
+  const entries = realSpellingsOf(defaultDenialLogDirectory()).map(
+    toLiteralPathEntry,
+  )
   const literal = (relativePath: string): PathEntry =>
     toLiteralPathEntry(path.resolve(cwd, relativePath))
   const beneathCwd = (pattern: string): PathEntry =>
@@ -1161,6 +1166,8 @@ function generateSandboxProfile({
     '  (global-name "com.apple.logd")',
     '  (global-name "com.apple.lsd.mapdb")',
     '  (global-name "com.apple.PowerManagement.control")',
+    '  (global-name "com.apple.SystemConfiguration.DNSConfiguration")',
+    '  (global-name "com.apple.SystemConfiguration.configd")',
     '  (global-name "com.apple.system.logger")',
     '  (global-name "com.apple.system.notification_center")',
     '  (global-name "com.apple.system.opendirectoryd.libinfo")',
@@ -1219,6 +1226,9 @@ function generateSandboxProfile({
     "; Specific safe system-sockets, doesn't allow network access",
     '(allow system-socket (require-all (socket-domain AF_SYSTEM) (socket-protocol 2)))',
     '',
+    '; Disk usage and network interface discovery',
+    '(allow system-info (info-type "vfs.disk-space") (info-type "net.link.addr"))',
+    '',
     '; sysctl - specific sysctls only',
     '(allow sysctl-read',
     '  (sysctl-name "hw.activecpu")',
@@ -1229,6 +1239,7 @@ function generateSandboxProfile({
     '  (sysctl-name "hw.cpufamily")',
     '  (sysctl-name "hw.cpufrequency")',
     '  (sysctl-name "hw.cpufrequency_compat")',
+    '  (sysctl-name "hw.cpusubfamily")',
     '  (sysctl-name "hw.cputype")',
     '  (sysctl-name "hw.l1dcachesize_compat")',
     '  (sysctl-name "hw.l1icachesize_compat")',
@@ -1261,6 +1272,7 @@ function generateSandboxProfile({
     '  (sysctl-name "kern.osvariant_status")',
     '  (sysctl-name "kern.osversion")',
     '  (sysctl-name "kern.secure_kernel")',
+    '  (sysctl-name "kern.sysv.semmns")', // Python ProcessPoolExecutor
     '  (sysctl-name "kern.tcsm_available")',
     '  (sysctl-name "kern.tcsm_enable")',
     '  (sysctl-name "kern.usrstack64")',

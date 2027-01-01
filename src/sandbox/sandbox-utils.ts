@@ -280,7 +280,7 @@ export function isSymlinkOutsideBoundary(
   // /tmp/claude -> /private/tmp/claude is OK
   // /var/folders/... -> /private/var/folders/... is OK
   if (
-    normalizedOriginal.startsWith('/tmp/') &&
+    (normalizedOriginal === '/tmp' || normalizedOriginal.startsWith('/tmp/')) &&
     normalizedResolved === '/private' + normalizedOriginal
   ) {
     return false
@@ -578,9 +578,28 @@ export function normalizePathForSandbox(
   return warnIfParentRefUnfolded(normalizedPath)
 }
 
+// Keep the child's TMPDIR and its write permission in sync on macOS.
+function sandboxTmpdir(): string {
+  const override = process.env.CLAUDE_CODE_TMPDIR || process.env.CLAUDE_TMPDIR
+  if (getPlatform() !== 'macos') return override || '/tmp/claude'
+
+  const dir = override || process.env.TMPDIR || '/tmp'
+  // Default write paths are interpreted as patterns. Never turn an env
+  // variable into a wildcard, a cwd-relative grant, or a grant on all of /.
+  if (
+    !path.isAbsolute(dir) ||
+    path.resolve(dir) === '/' ||
+    containsGlobChars(dir)
+  ) {
+    throw new Error(`Invalid sandbox TMPDIR: ${dir}`)
+  }
+  return dir
+}
+
 /**
  * What the sandbox itself needs writable: the child's stdio and the TMPDIR it
  * is handed (generateProxyEnvVars). Kept whatever is read-denied.
+ * getDefaultWritePaths adds the temp directory at wrap time.
  */
 const SANDBOX_OWN_WRITE_PATHS: readonly string[] = [
   '/dev/stdout',
@@ -589,8 +608,6 @@ const SANDBOX_OWN_WRITE_PATHS: readonly string[] = [
   '/dev/tty',
   '/dev/dtracehelper',
   '/dev/autofs_nowait',
-  '/tmp/claude',
-  '/private/tmp/claude',
 ]
 
 /**
@@ -618,7 +635,7 @@ const HOME_CONVENIENCE_WRITE_DIRS: readonly string[] = [
  * denyRead wins over the implicit write allow. It is kept when an `allowRead`
  * entry beneath that deny re-opens it, because the caller has already made it
  * readable. A caller who wants it writable regardless lists it in
- * `allowWrite`. What the sandbox itself needs (stdio, /tmp/claude) is never
+ * `allowWrite`. What the sandbox itself needs (stdio, TMPDIR) is never
  * left out.
  *
  * Pass the entries as configured, not expanded. `dir/**` counts as `dir`,
@@ -644,6 +661,9 @@ export function getDefaultWritePaths(readRules?: {
       : homeDirsNotReadDenied(home, readRules.denyRead, readRules.allowRead)
   return [
     ...SANDBOX_OWN_WRITE_PATHS,
+    ...(getPlatform() === 'macos'
+      ? [sandboxTmpdir()]
+      : ['/tmp/claude', '/private/tmp/claude']),
     ...keptDirs.map(rel => path.join(home, rel)),
   ]
 }
@@ -798,10 +818,7 @@ export function generateProxyEnvVars(
   // CLAUDE_CODE_TMPDIR is the current name; CLAUDE_TMPDIR is kept for
   // backwards compatibility (#141).
   if (!skipTmpdir) {
-    const tmpdir =
-      process.env.CLAUDE_CODE_TMPDIR ||
-      process.env.CLAUDE_TMPDIR ||
-      '/tmp/claude'
+    const tmpdir = sandboxTmpdir()
     envVars.push(`TMPDIR=${tmpdir}`)
   }
 

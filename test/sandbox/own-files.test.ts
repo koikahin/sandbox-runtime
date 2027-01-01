@@ -9,11 +9,10 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { ownInstallWarning } from '../../src/sandbox/own-files.js'
 import type { FilesystemPathEntry } from '../../src/sandbox/sandbox-config.js'
-import { isWindows } from '../helpers/platform.js'
+import { isWindows, restrictedFixtureParent } from '../helpers/platform.js'
 
 /** A copy of the library a sandboxed command may write is warned about, not
  *  denied: src/sandbox/own-files.ts says why. */
@@ -22,7 +21,7 @@ describe.skipIf(isWindows)('The library installed under a write path', () => {
   let project: string
 
   beforeEach(() => {
-    dir = realpathSync(mkdtempSync(join(tmpdir(), 'own-files-')))
+    dir = realpathSync(mkdtempSync(join(restrictedFixtureParent, 'own-files-')))
     project = join(dir, 'project')
   })
 

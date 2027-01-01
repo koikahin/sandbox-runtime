@@ -16,6 +16,10 @@ export interface DenialLog {
   close(): void
 }
 
+export function defaultDenialLogDirectory(): string {
+  return join(tmpdir(), 'srt-denials')
+}
+
 /** Write new denials as JSONL, opening the file only on the first denial. */
 export function createDenialLog(
   store: SandboxViolationStore,
@@ -24,7 +28,7 @@ export function createDenialLog(
 ): DenialLog {
   const logPath = requestedPath
     ? resolve(requestedPath)
-    : join(tmpdir(), 'srt-denials', `denials-${randomUUID()}.jsonl`)
+    : join(defaultDenialLogDirectory(), `denials-${randomUUID()}.jsonl`)
 
   let fd: number | undefined
   let writeError: unknown

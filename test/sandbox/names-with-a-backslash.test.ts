@@ -10,7 +10,6 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { wrapCommandWithSandboxMacOS } from '../../src/sandbox/macos-sandbox-utils.js'
 import type { SandboxRuntimeConfig } from '../../src/sandbox/sandbox-config.js'
@@ -20,7 +19,12 @@ import {
   pathSpellings,
 } from '../../src/sandbox/sandbox-utils.js'
 import { bwrapCanNamespaceNetwork } from '../helpers/bwrap-namespace.js'
-import { isLinux, isMacOS, isWindows } from '../helpers/platform.js'
+import {
+  isLinux,
+  isMacOS,
+  isWindows,
+  restrictedFixtureParent,
+} from '../helpers/platform.js'
 
 /**
  * Off Windows a backslash is a character of a file name like any other:
@@ -35,7 +39,7 @@ let root: string
 const savedCwd = process.cwd()
 
 beforeEach(() => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), 'backslash-')))
+  root = realpathSync(mkdtempSync(join(restrictedFixtureParent, 'backslash-')))
 })
 
 afterEach(async () => {

@@ -1730,12 +1730,20 @@ describe.if(!isWindows)(
       },
     )
 
-    it('gives the macOS file rules it gave before', () => {
-      const wrapped = macProfile(
-        { denyOnly: lists.denyRead, allowWithinDeny: lists.allowRead },
-        { allowOnly: lists.allowWrite, denyWithinAllow: lists.denyWrite },
-      )
-      expect(fileRulesOf(wrapped)).toBe(EXPECTED_MACOS_FILE_RULES)
+    it('gives the expected macOS file rules', () => {
+      // The mandatory denial-log directory is relative to the host TMPDIR.
+      const saved = process.env.TMPDIR
+      try {
+        process.env.TMPDIR = ROOT
+        const wrapped = macProfile(
+          { denyOnly: lists.denyRead, allowWithinDeny: lists.allowRead },
+          { allowOnly: lists.allowWrite, denyWithinAllow: lists.denyWrite },
+        )
+        expect(fileRulesOf(wrapped)).toBe(EXPECTED_MACOS_FILE_RULES)
+      } finally {
+        if (saved === undefined) delete process.env.TMPDIR
+        else process.env.TMPDIR = saved
+      }
     })
   },
 )
@@ -1805,6 +1813,7 @@ const EXPECTED_MACOS_FILE_RULES = String.raw`; File read
   (regex "^/srt-literal-path-entries/proj/(.*/)?node_modules(/.*)?$")
   (regex "^/srt-literal-path-entries/proj/locked/.*(/.*)?$")
   (regex "^/srt-literal-path-entries/proj/[^/]\\.lock(/.*)?$")
+  (subpath "/srt-literal-path-entries/srt-denials")
   (subpath "/.gitconfig")
   (regex "^/(.*/)?\\.gitconfig(/.*)?$")
   (subpath "/.gitmodules")
@@ -1844,6 +1853,7 @@ const EXPECTED_MACOS_FILE_RULES = String.raw`; File read
   (regex "^/srt-literal-path-entries/proj/locked/.*(/.*)?$")
   (literal "/srt-literal-path-entries/proj/locked")
   (regex "^/srt-literal-path-entries/proj/[^/]\\.lock(/.*)?$")
+  (subpath "/srt-literal-path-entries/srt-denials")
   (subpath "/.gitconfig")
   (regex "^/(.*/)?\\.gitconfig(/.*)?$")
   (subpath "/.gitmodules")

@@ -949,6 +949,26 @@ describe.if(isMacOS)('macOS Seatbelt Unix Domain Socket Support', () => {
   })
 })
 
+it.if(isMacOS)(
+  'permits the specific system probes used by coding tools in the filtered profile',
+  () => {
+    const wrapped = wrapCommandWithSandboxMacOS({
+      command: 'true',
+      needsNetworkRestriction: true,
+      readConfig: undefined,
+      writeConfig: undefined,
+    })
+    expect(wrapped).toContain('(sysctl-name "hw.cpusubfamily")')
+    expect(wrapped).toContain('(info-type "net.link.addr")')
+    expect(wrapped).toContain(
+      '(global-name "com.apple.SystemConfiguration.DNSConfiguration")',
+    )
+    expect(wrapped).toContain(
+      '(global-name "com.apple.SystemConfiguration.configd")',
+    )
+  },
+)
+
 describe.if(isMacOS)('macOS Seatbelt Process Enumeration', () => {
   it('should allow enumerating all process IDs (kern.proc.all sysctl)', () => {
     // This tests that psutil.pids() and similar process enumeration works.

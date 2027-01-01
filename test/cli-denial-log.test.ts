@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -15,10 +16,13 @@ const cliPath = join(import.meta.dir, '..', 'src', 'cli.ts')
 
 describe.if(isMacOS || isLinux)('CLI denial logging', () => {
   let dir: string
+  let temp: string
   let logPath: string
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'srt-cli-denials-'))
+    temp = join(dir, 'tmp')
+    mkdirSync(temp)
     logPath = join(dir, 'logs', 'denials.jsonl')
   })
 
@@ -43,7 +47,13 @@ describe.if(isMacOS || isLinux)('CLI denial logging', () => {
     if (output) args.push('--denial-log-file', output)
     return spawnSync(process.execPath, [...args, '--', ...command], {
       encoding: 'utf8',
-      env: { ...process.env, HOME: dir, TMPDIR: dir },
+      env: {
+        ...process.env,
+        HOME: dir,
+        TMPDIR: temp,
+        CLAUDE_CODE_TMPDIR: '',
+        CLAUDE_TMPDIR: '',
+      },
       timeout: 10000,
     })
   }
@@ -74,8 +84,46 @@ describe.if(isMacOS || isLinux)('CLI denial logging', () => {
     expect(result.stderr).not.toContain('Missing END')
     expect(result.stderr).not.toContain('[Sandbox] Denial log:')
     expect(result.stderr).not.toContain('[Sandbox] Logged ')
-    expect(existsSync(join(dir, 'srt-denials'))).toBe(false)
+    expect(existsSync(join(temp, 'srt-denials'))).toBe(false)
   })
+
+  test.if(isMacOS)(
+    'allows native temp files but protects the default log directory',
+    () => {
+      const logs = join(temp, 'srt-denials')
+      const result = runCli(
+        ['sh', '-c', 'touch "$TMPDIR/ok" && mkdir "$TMPDIR/srt-denials"'],
+        'filtered',
+      )
+      expect(existsSync(join(temp, 'ok'))).toBe(true)
+      expect(result.status).toBe(1)
+      expect(result.stderr).toContain(`[Sandbox] Denial log: ${logs}/`)
+      expect(
+        runCli(['touch', join(logs, 'spoof')], 'filtered', logPath).status,
+      ).toBe(1)
+      expect(readDenials()).toContainEqual(
+        expect.stringContaining(join(logs, 'spoof')),
+      )
+    },
+  )
+
+  test.if(isMacOS)(
+    'Python can check disk space and process pool limits without denials',
+    () => {
+      const result = runCli(
+        [
+          'python3',
+          '-B',
+          '-c',
+          'import os, shutil; assert shutil.disk_usage(".").total > 0; assert os.sysconf("SC_SEM_NSEMS_MAX") >= 256',
+        ],
+        'filtered',
+        logPath,
+      )
+      expect(result.status).toBe(0)
+      expect(existsSync(logPath)).toBe(false)
+    },
+  )
 
   test.if(isMacOS)('captures a denied filesystem access as JSONL', () => {
     const deniedPath = join(dir, 'blocked-write.txt')

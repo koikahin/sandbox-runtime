@@ -8,7 +8,12 @@ import {
   getDefaultWritePaths,
   isAtOrUnder,
 } from '../../src/sandbox/sandbox-utils.js'
-import { isLinux, isMacOS, isWindows } from '../helpers/platform.js'
+import {
+  isLinux,
+  isMacOS,
+  isWindows,
+  restrictedFixtureParent,
+} from '../helpers/platform.js'
 
 const REPO_ROOT = join(import.meta.dir, '../..')
 const NPM_LOGS = '.npm/_logs'
@@ -20,8 +25,14 @@ const SANDBOX_OWN = [
   '/dev/tty',
   '/dev/dtracehelper',
   '/dev/autofs_nowait',
-  '/tmp/claude',
-  '/private/tmp/claude',
+  ...(isMacOS
+    ? [
+        process.env.CLAUDE_CODE_TMPDIR ||
+          process.env.CLAUDE_TMPDIR ||
+          process.env.TMPDIR ||
+          '/tmp',
+      ]
+    : ['/tmp/claude', '/private/tmp/claude']),
 ]
 
 /**
@@ -201,8 +212,7 @@ describe.if(isLinux || isMacOS)(
     let fakeHome: string
 
     beforeAll(() => {
-      // On macOS tmpdir() is under /var, which normalizes to /private/var.
-      fakeHome = mkdtempSync(join(tmpdir(), 'srt-home-'))
+      fakeHome = mkdtempSync(join(restrictedFixtureParent, 'srt-home-'))
       mkdirSync(join(fakeHome, '.npm'))
       mkdirSync(join(fakeHome, CLAUDE_DEBUG), { recursive: true })
     })

@@ -1,13 +1,17 @@
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { wrapCommandWithSandboxMacOS } from '../../src/sandbox/macos-sandbox-utils.js'
 import type { SandboxRuntimeConfig } from '../../src/sandbox/sandbox-config.js'
 import { SandboxManager } from '../../src/sandbox/sandbox-manager.js'
 import { bwrapCanNamespace } from '../helpers/bwrap-namespace.js'
-import { isLinux, isMacOS, isWindows } from '../helpers/platform.js'
+import {
+  isLinux,
+  isMacOS,
+  isWindows,
+  restrictedFixtureParent,
+} from '../helpers/platform.js'
 
 /**
  * An entry with brackets that spell no set of characters, because a range in
@@ -20,7 +24,7 @@ import { isLinux, isMacOS, isWindows } from '../helpers/platform.js'
  */
 
 const ROOT = join(
-  isWindows ? tmpdir() : realpathSync(tmpdir()),
+  isWindows ? restrictedFixtureParent : realpathSync(restrictedFixtureParent),
   'brackets-no-set-' + Date.now(),
 )
 const TREE = join(ROOT, 'tree')

@@ -7,12 +7,15 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SandboxRuntimeConfigSchema } from '../../src/sandbox/sandbox-config.js'
 import type { SandboxRuntimeConfig } from '../../src/sandbox/sandbox-config.js'
 import { SandboxManager } from '../../src/sandbox/sandbox-manager.js'
-import { isLinux, isMacOS } from '../helpers/platform.js'
+import {
+  isLinux,
+  isMacOS,
+  restrictedFixtureParent,
+} from '../helpers/platform.js'
 
 const lists = { denyRead: [], allowWrite: [], denyWrite: [] }
 const network = { allowedDomains: [], deniedDomains: [] }
@@ -46,7 +49,9 @@ describe('the default keys', () => {
 describe.if(isLinux || isMacOS)('writes', () => {
   let folder: string
   beforeEach(() => {
-    folder = realpathSync(mkdtempSync(join(tmpdir(), 'default-')))
+    folder = realpathSync(
+      mkdtempSync(join(restrictedFixtureParent, 'default-')),
+    )
     writeFileSync(join(folder, 'kept'), 'secret')
   })
   afterEach(async () => {

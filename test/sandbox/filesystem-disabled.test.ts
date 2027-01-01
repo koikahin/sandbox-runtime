@@ -7,11 +7,13 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SandboxManager } from '../../src/sandbox/sandbox-manager.js'
 import type { SandboxRuntimeConfig } from '../../src/sandbox/sandbox-config.js'
-import { isSupportedPlatform } from '../helpers/platform.js'
+import {
+  isSupportedPlatform,
+  restrictedFixtureParent,
+} from '../helpers/platform.js'
 
 /**
  * Tests for filesystem.disabled.
@@ -22,7 +24,10 @@ import { isSupportedPlatform } from '../helpers/platform.js'
  * applied. Network/credential-env restrictions are unaffected.
  */
 describe.if(isSupportedPlatform)('filesystem.disabled', () => {
-  const TEST_DIR = join(tmpdir(), 'srt-fs-disabled-' + Date.now())
+  const TEST_DIR = join(
+    restrictedFixtureParent,
+    'srt-fs-disabled-' + Date.now(),
+  )
   const TEST_WRITE_FILE = join(TEST_DIR, 'write.txt')
   const TEST_READ_FILE = join(TEST_DIR, 'read.txt')
   const TEST_CONTENT = 'disabled-ok'

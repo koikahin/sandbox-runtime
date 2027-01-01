@@ -1,3 +1,12 @@
+**Changes in this fork**
+
+- **Networking.** On macOS and Linux, `network.mode` defaults to `"filtered"`. Set it to `"unrestricted"` for direct host networking and Unix sockets with filesystem restrictions still in effect. This bypasses domain rules and prompts and is incompatible with credential masking.
+- **Denial logs.** The CLI creates a JSONL file on the first denial, prints its path, and reports the count at exit. Use `--denial-log-file <path>` to choose the file. Clean runs leave it untouched.
+- **macOS monitoring.** The CLI reads NDJSON and uses `SandboxManager.wrapWithSandboxMonitored()`. This API waits for START and returns a wrapped command, a per-launch ID and `waitForEnd()`. Await it after exit. A missing END means the report may be incomplete.
+- **macOS defaults.** The profile permits CPU, semaphore, disk, interface and network configuration queries. Restricted writes include the host's `TMPDIR` (fallback `/tmp`) instead of `/tmp/claude`. The Claude temp overrides take precedence. The default `srt-denials` directory stays write-protected.
+
+---
+
 # Anthropic Sandbox Runtime (srt)
 
 A lightweight sandboxing tool for enforcing filesystem and network restrictions on arbitrary processes at the OS level, without requiring a container.
@@ -172,13 +181,6 @@ srt --debug curl https://example.com
 
 # Specify custom settings file
 srt --settings /path/to/srt-settings.json npm install
-
-# Every command logs denied accesses to an automatically-created temporary
-# JSONL file and prints its location
-srt npm install
-
-# Choose the log path explicitly
-srt --denial-log-file /tmp/npm-denials.jsonl -- npm install
 ```
 
 The settings file is optional — with no file at `~/.srt-settings.json`, `srt`
@@ -325,28 +327,6 @@ const annotated = SandboxManager.annotateStderrWithSandboxFailures(
 )
 ```
 
-**Monitored macOS commands.** The macOS CLI uses `SandboxManager.wrapWithSandboxMonitored()`. It accepts the same arguments as `wrapWithSandbox()` and generates a fresh 128-bit random `commandId` unless you supply a nonempty one. Use the returned ID for lookups. Initialize once with log monitoring enabled and wrap each launch separately, including retries.
-
-```typescript
-import { once } from 'node:events'
-
-await SandboxManager.initialize(config, undefined, true)
-try {
-  const run = await SandboxManager.wrapWithSandboxMonitored('npm test')
-  const child = spawn(run.wrappedCommand, { shell: true, stdio: 'inherit' })
-  const [code] = await once(child, 'exit')
-  if (!(await run.waitForEnd())) console.warn('Denials may be incomplete')
-  const store = SandboxManager.getSandboxViolationStore()
-  console.log(code, store.getViolationsForCommand(run.commandId))
-} finally {
-  await SandboxManager.reset()
-}
-```
-
-The first monitored wrap waits for a START probe on the session's log stream. It retries every 25 ms and rejects after one second without readiness. A helper shell inside the sandbox saves the foreground command's exit status, triggers a distinct END probe, and exits with the saved status. Call `waitForEnd()` after exit. It remembers early delivery and returns `false` if the monitor stops or END is still missing after 750 ms. The CLI warns and preserves the exit status. If a launch is abandoned or fails to spawn in a long-lived session, call `run.cancel()` to release its pending marker.
-
-Both probes stay out of violation reports. END cannot account for dropped log records or later activity from background processes. The original `wrapWithSandbox()` continues to return a shell string and defaults to command-text attribution.
-
 **Asking about a host no rule decides (the ask callback).** The second argument to `SandboxManager.initialize` is an optional `SandboxAskCallback`. It is asked about a destination that neither `network.deniedDomains`, nor `network.allowedDomains`, nor a per-command allow list (next section) decided, and it is never asked under `network.strictAllowlist`. Without a callback such a destination is denied. The callback resolves to one of:
 
 - `true` - allow the connection. Only the value `true` allows.
@@ -484,7 +464,6 @@ srt --settings /path/to/srt-settings.json <command>
 
 Uses an **allow-only pattern** - all network access is denied by default.
 
-- `network.mode` defaults to `"filtered"`. On macOS and Linux, `"unrestricted"` lets a command and its descendants use the host network and Unix sockets directly, bypassing SRT's domain rules and prompts. The filesystem policy still applies. Clients can use proxy settings inherited from the parent environment. Credential masking requires filtered networking.
 - `network.allowedDomains` - Array of allowed domains (supports wildcards like `*.example.com`). Empty array = no network access. An optional `:port` suffix (`api.example.com:443`, `*.example.com:8443`) restricts an entry to that destination port; entries without a port match any port.
   - IPv6 literals must be bracketed, RFC 3986-style: `[::1]`, `[2001:db8::1]:443`. An unbracketed multi-colon entry is rejected as ambiguous (`2001:db8::1:443` is itself a valid address).
 - `network.deniedDomains` - Array of denied domains (checked first, takes precedence over allowedDomains). Same `:port` suffix, and a bare `*` (or `*:22`) is accepted for deny-all.
@@ -664,26 +643,6 @@ Examples:
 - `filesystem.default` - `"deny"` or `"allow"`, falling back to the top-level `default`: whether a path that no list names is writable. Reads are allowed either way. With `"allow"` (macOS and Linux), `denyRead` and `denyWrite` apply and the mandatory deny paths do not, so list what must stay as it is, such as the embedder's own settings, or the folder of a socket whose server runs what it is sent. On macOS a `denyWrite` path also holds through a linked folder. `filesystem.disabled: true` is unchanged and still ignores every list, and `disabled: false` wins over `"allow"`.
 
 ### Common Configuration Recipes
-
-**Filesystem restrictions with unrestricted network** (macOS and Linux):
-
-```json
-{
-  "network": {
-    "mode": "unrestricted",
-    "allowedDomains": [],
-    "deniedDomains": []
-  },
-  "filesystem": {
-    "denyRead": ["/Users"],
-    "allowRead": ["."],
-    "allowWrite": [".", "/tmp"],
-    "denyWrite": [".env"]
-  }
-}
-```
-
-The shared proxy starts normally. To override the mode for one command, pass `{ network: { ...config.network, mode: "unrestricted" } }` as the third argument of `wrapWithSandbox()` or `wrapWithSandboxArgv()`. Use `"filtered"` to route one command through the proxy. Changing the default with `updateConfig()` affects future launches.
 
 **Restrict only the network** (macOS):
 
@@ -1373,21 +1332,6 @@ When a sandboxed process attempts to access a restricted resource:
 2. **Logs the violation** (platform-specific mechanisms)
 3. **Notifies the user** (in Claude Code, this triggers a permission prompt)
 
-On the first denial, the CLI creates a log and prints its path to stderr. At exit it reports the count and path. By default each session gets a separate `srt-denials/denials-<uuid>.jsonl` file under the operating system's temporary directory. A run with no denials prints neither message and leaves any existing log untouched. The first denial overwrites an existing file at a specified path. Use `--denial-log-file <path>` when the log needs a specific or durable location:
-
-```bash
-srt --settings .srt-settings.json -- npm test
-srt --settings .srt-settings.json --denial-log-file /tmp/npm-denials.jsonl -- npm test
-```
-
-The file is newline-delimited JSON, with one record per denial, making it suitable for later grouping into read/write path trees:
-
-```json
-{"timestamp":"2026-08-05T12:34:56.789Z","command":"npm test","denial":"deny file-read-data /Users/example/.config/tool"}
-```
-
-Configured `ignoreViolations` patterns and SRT's built-in noise exclusions are applied before records reach this log.
-
 **macOS**: The sandbox runtime taps into macOS's system sandbox violation log store. This provides real-time notifications with detailed information about what was attempted and why it was blocked. This is the same mechanism Claude Code uses for violation detection.
 
 ```bash
@@ -1395,7 +1339,7 @@ Configured `ignoreViolations` patterns and SRT's built-in noise exclusions are a
 log stream --predicate 'process == "sandbox-exec"' --style syslog
 ```
 
-**Linux**: When monitoring is enabled, SRT's seccomp observer reports denied write-intent calls. Bubblewrap does not expose equivalent denied-read events, so use `strace` when read-denial tracing is required:
+**Linux**: Bubblewrap doesn't provide built-in violation reporting. Use `strace` to trace system calls and identify blocked operations:
 
 ```bash
 # Trace all denied operations

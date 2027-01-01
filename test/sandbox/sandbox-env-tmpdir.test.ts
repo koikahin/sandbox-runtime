@@ -1,13 +1,19 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test'
-import { generateProxyEnvVars } from '../../src/sandbox/sandbox-utils.js'
+import {
+  generateProxyEnvVars,
+  getDefaultWritePaths,
+} from '../../src/sandbox/sandbox-utils.js'
+import { isMacOS } from '../helpers/platform.js'
 
 describe('generateProxyEnvVars: TMPDIR', () => {
   const saved = {
+    TMPDIR: process.env.TMPDIR,
     CLAUDE_CODE_TMPDIR: process.env.CLAUDE_CODE_TMPDIR,
     CLAUDE_TMPDIR: process.env.CLAUDE_TMPDIR,
   }
 
   beforeEach(() => {
+    delete process.env.TMPDIR
     delete process.env.CLAUDE_CODE_TMPDIR
     delete process.env.CLAUDE_TMPDIR
   })
@@ -35,8 +41,29 @@ describe('generateProxyEnvVars: TMPDIR', () => {
     expect(generateProxyEnvVars()).toContain('TMPDIR=/tmp/claude-1001')
   })
 
-  it('falls back to /tmp/claude when neither is set', () => {
-    expect(generateProxyEnvVars()).toContain('TMPDIR=/tmp/claude')
+  it('uses the platform fallback when no temp directory is set', () => {
+    const dir = isMacOS ? '/tmp' : '/tmp/claude'
+    expect(generateProxyEnvVars()).toContain('TMPDIR=' + dir)
+    expect(getDefaultWritePaths()).toContain(dir)
+  })
+
+  it.if(isMacOS)(
+    'grants the selected directory, including an explicit override',
+    () => {
+      process.env.TMPDIR = '/var/folders/test/T/'
+      expect(generateProxyEnvVars()).toContain('TMPDIR=/var/folders/test/T/')
+      expect(getDefaultWritePaths()).toContain('/var/folders/test/T/')
+      process.env.CLAUDE_CODE_TMPDIR = '/tmp/override'
+      expect(getDefaultWritePaths()).toContain('/tmp/override')
+      expect(getDefaultWritePaths()).not.toContain('/var/folders/test/T/')
+    },
+  )
+
+  it.if(isMacOS)('does not turn TMPDIR into a broad write rule', () => {
+    for (const dir of ['/', 'relative', '/tmp/*']) {
+      process.env.TMPDIR = dir
+      expect(() => getDefaultWritePaths()).toThrow('Invalid sandbox TMPDIR')
+    }
   })
 
   it('omits TMPDIR when skipTmpdir is true', () => {
