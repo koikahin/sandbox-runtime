@@ -325,6 +325,28 @@ const annotated = SandboxManager.annotateStderrWithSandboxFailures(
 )
 ```
 
+**Monitored macOS commands.** The macOS CLI uses `SandboxManager.wrapWithSandboxMonitored()`. It accepts the same arguments as `wrapWithSandbox()` and generates a fresh 128-bit random `commandId` unless you supply a nonempty one. Use the returned ID for lookups. Initialize once with log monitoring enabled and wrap each launch separately, including retries.
+
+```typescript
+import { once } from 'node:events'
+
+await SandboxManager.initialize(config, undefined, true)
+try {
+  const run = await SandboxManager.wrapWithSandboxMonitored('npm test')
+  const child = spawn(run.wrappedCommand, { shell: true, stdio: 'inherit' })
+  const [code] = await once(child, 'exit')
+  if (!(await run.waitForEnd())) console.warn('Denials may be incomplete')
+  const store = SandboxManager.getSandboxViolationStore()
+  console.log(code, store.getViolationsForCommand(run.commandId))
+} finally {
+  await SandboxManager.reset()
+}
+```
+
+The first monitored wrap waits for a START probe on the session's log stream. It retries every 25 ms and rejects after one second without readiness. A helper shell inside the sandbox saves the foreground command's exit status, triggers a distinct END probe, and exits with the saved status. Call `waitForEnd()` after exit. It remembers early delivery and returns `false` if the monitor stops or END is still missing after 750 ms. The CLI warns and preserves the exit status. If a launch is abandoned or fails to spawn in a long-lived session, call `run.cancel()` to release its pending marker.
+
+Both probes stay out of violation reports. END cannot account for dropped log records or later activity from background processes. The original `wrapWithSandbox()` continues to return a shell string and defaults to command-text attribution.
+
 **Asking about a host no rule decides (the ask callback).** The second argument to `SandboxManager.initialize` is an optional `SandboxAskCallback`. It is asked about a destination that neither `network.deniedDomains`, nor `network.allowedDomains`, nor a per-command allow list (next section) decided, and it is never asked under `network.strictAllowlist`. Without a callback such a destination is denied. The callback resolves to one of:
 
 - `true` - allow the connection. Only the value `true` allows.

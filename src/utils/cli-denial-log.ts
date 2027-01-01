@@ -4,7 +4,7 @@ import { createDenialLog, type DenialLog } from './denial-log.js'
 
 /** Keep log ownership and asynchronous shutdown out of the CLI's command flow. */
 export function createCliDenialLog(): {
-  start(path?: string): Promise<void>
+  start(path?: string): void
   exit(code: number): Promise<never>
 } {
   let log: DenialLog | undefined
@@ -14,8 +14,8 @@ export function createCliDenialLog(): {
     try {
       try {
         if (log) {
-          // Give the violation monitors time to deliver the command's tail.
-          await setTimeout(process.platform === 'darwin' ? 750 : 25)
+          // The macOS CLI already waited for the command's END marker.
+          if (process.platform !== 'darwin') await setTimeout(25)
           log.close()
           if (log.count > 0) {
             console.error(
@@ -36,14 +36,12 @@ export function createCliDenialLog(): {
   }
 
   return {
-    async start(path) {
+    start(path) {
       log = createDenialLog(
         SandboxManager.getSandboxViolationStore(),
         path,
         logPath => console.error(`[Sandbox] Denial log: ${logPath}`),
       )
-      // Give macOS log stream time to install its predicate before spawning.
-      if (process.platform === 'darwin') await setTimeout(200)
     },
     exit(code) {
       // An error and an exit event can race; only one shutdown owns the log.

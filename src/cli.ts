@@ -526,7 +526,7 @@ async function main(): Promise<void> {
             interrupted.signal.throwIfAborted()
             throw err
           }
-          await denialLog.start(options.denialLogFile)
+          denialLog.start(options.denialLogFile)
 
           // Read config updates only now. The stream has been waiting
           // unread, so nothing the caller wrote meanwhile is lost, and an
@@ -703,19 +703,33 @@ async function main(): Promise<void> {
             })
           } else {
             // The wrap can take seconds over a large tree.
-            const sandboxedCommand = await SandboxManager.wrapWithSandbox(
+            const args = [
               command,
               undefined,
               undefined,
               interrupted.signal,
-            )
+            ] as const
+            const monitored =
+              process.platform === 'darwin'
+                ? await SandboxManager.wrapWithSandboxMonitored(...args)
+                : undefined
+            const sandboxedCommand =
+              monitored?.wrappedCommand ??
+              (await SandboxManager.wrapWithSandbox(...args))
             aboutToSpawn()
             const spawned = spawn(sandboxedCommand, {
               shell: true,
               stdio: sandboxedStdio(controlFd),
             })
             child = spawned
-            spawned.on('exit', onCommandExit)
+            spawned.on('exit', async (code, signal) => {
+              if (monitored && !(await monitored.waitForEnd())) {
+                console.error(
+                  '[Sandbox] Missing END marker. Denial log may be incomplete.',
+                )
+              }
+              onCommandExit(code, signal)
+            })
             spawned.on('error', error => {
               console.error(`Failed to execute command: ${error.message}`)
               void denialLog.exit(1)

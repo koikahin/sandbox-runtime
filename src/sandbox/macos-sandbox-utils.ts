@@ -3,6 +3,11 @@ import { spawn } from 'child_process'
 import * as fs from 'fs'
 import * as path from 'path'
 import { createInterface } from 'node:readline'
+import {
+  sessionSuffix,
+  type EndSentinel,
+  type MacOSLogSentinels,
+} from './macos-log-sentinels.js'
 import { logForDebugging } from '../utils/debug.js'
 import { whichSync } from '../utils/which.js'
 import { buildJavaToolOptions } from './java-proxy-agent.js'
@@ -38,6 +43,7 @@ import type { IgnoreViolationsConfig } from './sandbox-config.js'
 
 export interface MacOSSandboxParams {
   command: string
+  endSentinel?: EndSentinel
   /**
    * Attribution key for this invocation: the string encoded into the
    * seatbelt log tag and the proxy username, and reported as the
@@ -150,8 +156,6 @@ export interface SandboxViolationEvent {
 export type SandboxViolationCallback = (
   violation: SandboxViolationEvent,
 ) => void
-
-const sessionSuffix = `_${Math.random().toString(36).slice(2, 11)}_SBX`
 
 /** TMPDIR of commands under allowByDefault, where they may have Unix sockets. */
 let ownFolder: string | undefined
@@ -1246,6 +1250,7 @@ function generateSandboxProfile({
     '  (sysctl-name "kern.argmax")',
     '  (sysctl-name "kern.bootargs")',
     '  (sysctl-name "kern.hostname")',
+    '  (sysctl-name "kern.iossupportversion")',
     '  (sysctl-name "kern.maxfiles")',
     '  (sysctl-name "kern.maxfilesperproc")',
     '  (sysctl-name "kern.maxproc")',
@@ -1496,6 +1501,7 @@ export function wrapCommandWithSandboxMacOS(
   const {
     command,
     commandId,
+    endSentinel,
     needsNetworkRestriction,
     httpProxyPort,
     socksProxyPort,
@@ -1709,7 +1715,17 @@ export function wrapCommandWithSandboxMacOS(
     ...proxyEnvArgs,
     '/usr/bin/sandbox-exec',
     '-p',
-    profile,
+    endSentinel ? `${profile}\n${endSentinel.rule}` : profile,
+    // Keep the command in its own shell so exit, exec, and traps cannot
+    // skip the final metadata check. Pass the command as an argument.
+    ...(endSentinel
+      ? [
+          '/bin/sh',
+          '-pc',
+          '"$@"; status=$?; test -e "$0"; exit "$status"',
+          endSentinel.path,
+        ]
+      : []),
     shell,
     '-c',
     command,
@@ -1757,6 +1773,7 @@ export function startMacOSSandboxLogMonitor(
    *  `sanitizeUnregisteredCommandKey`, which treats the key as the untrusted
    *  bytes it arrived as. */
   resolveCommandText: (decodedKey: string) => string,
+  sentinels?: MacOSLogSentinels,
 ): () => void {
   const logProcess = spawn('log', [
     'stream',
@@ -1775,7 +1792,7 @@ export function startMacOSSandboxLogMonitor(
     if (line.startsWith('Filtering the log data using ')) return
 
     const message: unknown = JSON.parse(line).eventMessage
-    if (typeof message !== 'string') return
+    if (typeof message !== 'string' || sentinels?.consume(message)) return
 
     const marker = tag.exec(message)
     const violationDetails = message
@@ -1816,17 +1833,20 @@ export function startMacOSSandboxLogMonitor(
   })
 
   logProcess.on('error', (error: Error) => {
+    sentinels?.stop()
     logForDebugging(
       `[Sandbox Monitor] Failed to start log stream: ${error.message}`,
     )
   })
 
-  logProcess.on('exit', (code: number | null) => {
+  logProcess.on('close', (code: number | null) => {
+    sentinels?.stop()
     logForDebugging(`[Sandbox Monitor] Log stream exited with code: ${code}`)
   })
 
   return () => {
     logForDebugging('[Sandbox Monitor] Stopping log monitor')
+    sentinels?.stop()
     logProcess.kill('SIGTERM')
   }
 }

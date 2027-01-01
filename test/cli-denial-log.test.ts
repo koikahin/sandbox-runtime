@@ -37,8 +37,6 @@ describe.if(isMacOS || isLinux)('CLI denial logging', () => {
       JSON.stringify({
         network: { mode, allowedDomains: [], deniedDomains: [] },
         filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
-        // Bash probes this sysctl on startup, even for `true`.
-        ignoreViolations: { '*': ['sysctl-read kern.iossupportversion'] },
       }),
     )
     const args = ['run', cliPath, '--settings', settingsPath]
@@ -73,6 +71,7 @@ describe.if(isMacOS || isLinux)('CLI denial logging', () => {
   test.if(isMacOS)('stays silent and creates no log for a clean run', () => {
     const result = runCli(['true'], 'unrestricted')
     expect(result.status).toBe(0)
+    expect(result.stderr).not.toContain('Missing END')
     expect(result.stderr).not.toContain('[Sandbox] Denial log:')
     expect(result.stderr).not.toContain('[Sandbox] Logged ')
     expect(existsSync(join(dir, 'srt-denials'))).toBe(false)

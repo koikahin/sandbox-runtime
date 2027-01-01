@@ -51,6 +51,7 @@ import type { RipgrepConfig } from '../utils/ripgrep.js'
 import { getPlatform, getWslVersion } from '../utils/platform.js'
 import * as fs from 'fs'
 import { randomBytes } from 'node:crypto'
+import { MacOSLogSentinels, type EndSentinel } from './macos-log-sentinels.js'
 import type {
   CredentialsConfig,
   FilesystemPathEntry,
@@ -212,6 +213,7 @@ let initializeGeneration = 0
 let windowsProfileGrantAbort: AbortController | undefined
 let cleanupRegistered = false
 let ownInstallLogged = false
+let macOSLogSentinels: MacOSLogSentinels | undefined
 let logMonitorShutdown: (() => void) | undefined
 let linuxMonitor: LinuxViolationMonitor | undefined
 let parentProxy: ResolvedParentProxy | undefined
@@ -1407,10 +1409,12 @@ async function initializeSteps(
 
   // Start log monitor for macOS if enabled
   if (enableLogMonitor && getPlatform() === 'macos') {
+    macOSLogSentinels = new MacOSLogSentinels()
     logMonitorShutdown = startMacOSSandboxLogMonitor(
       sandboxViolationStore.addViolation.bind(sandboxViolationStore),
       config.ignoreViolations,
       resolveCommandText,
+      macOSLogSentinels,
     )
     logForDebugging('Started macOS sandbox log monitor')
   }
@@ -2807,6 +2811,44 @@ async function wrapWithSandbox(
   )
 }
 
+/**
+ * macOS only. Await monitor readiness once, then arm a distinct END for
+ * this launch. Call waitForEnd after exit, or cancel if never spawned.
+ */
+async function wrapWithSandboxMonitored(
+  command: string,
+  binShell?: string,
+  customConfig?: Partial<SandboxRuntimeConfig>,
+  abortSignal?: AbortSignal,
+  options?: WrapWithSandboxOptions,
+) {
+  const monitor = macOSLogSentinels
+  if (!monitor)
+    throw new Error('Initialize SRT with macOS log monitoring enabled')
+  abortSignal?.throwIfAborted()
+  await monitor.ready()
+  abortSignal?.throwIfAborted()
+  const commandId = options?.commandId || randomBytes(16).toString('base64url')
+  const { sentinel, waitForEnd, cancel } = monitor.prepareEnd()
+  try {
+    const wrappedCommand = await wrapWithSandboxAgain(
+      0,
+      command,
+      binShell,
+      customConfig,
+      abortSignal,
+      { ...options, commandId },
+      sentinel,
+    )
+    if (monitor !== macOSLogSentinels)
+      throw new Error('Sandbox session reset during wrap')
+    return { wrappedCommand, commandId, waitForEnd, cancel }
+  } catch (error) {
+    cancel()
+    throw error
+  }
+}
+
 /** {@link wrapWithSandbox}, having started over `restarts` times. */
 async function wrapWithSandboxAgain(
   restarts: number,
@@ -2815,6 +2857,7 @@ async function wrapWithSandboxAgain(
   customConfig?: Partial<SandboxRuntimeConfig>,
   abortSignal?: AbortSignal,
   options?: WrapWithSandboxOptions,
+  endSentinel?: EndSentinel,
 ): Promise<string> {
   // INVARIANT: an attempt waits before it reads anything, so that it goes by
   // the configuration, the working directory and the disk it finds afterwards.
@@ -2828,6 +2871,7 @@ async function wrapWithSandboxAgain(
       customConfig,
       abortSignal,
       options,
+      endSentinel,
     )
   } finally {
     walkEnded()
@@ -2844,6 +2888,7 @@ async function wrapWithSandboxOnce(
   customConfig?: Partial<SandboxRuntimeConfig>,
   abortSignal?: AbortSignal,
   options?: WrapWithSandboxOptions,
+  endSentinel?: EndSentinel,
 ): Promise<string> {
   const platform = getPlatform()
   const commandId = options?.commandId
@@ -2865,6 +2910,7 @@ async function wrapWithSandboxOnce(
       customConfig,
       abortSignal,
       options,
+      endSentinel,
     )
   }
   /** `steps`, left as soon as the host is seen to have moved on: what they
@@ -3089,6 +3135,7 @@ async function wrapWithSandboxOnce(
       // macOS sandbox profile supports glob patterns directly, no ripgrep needed
       return wrapCommandWithSandboxMacOS({
         command,
+        endSentinel,
         commandId,
         needsNetworkRestriction,
         // Only pass proxy ports if proxy is running (when there are domains to filter)
@@ -3825,6 +3872,7 @@ async function reset(): Promise<void> {
   if (logMonitorShutdown) {
     logMonitorShutdown()
     logMonitorShutdown = undefined
+    macOSLogSentinels = undefined
   }
   if (linuxMonitor) {
     linuxMonitor.stop()
@@ -4072,6 +4120,7 @@ export interface ISandboxManager {
     abortSignal?: AbortSignal,
     options?: WrapWithSandboxOptions,
   ): Promise<string>
+  wrapWithSandboxMonitored: typeof wrapWithSandboxMonitored
   wrapWithSandboxArgv(
     command: string,
     binShell?: string | WindowsBinShell,
@@ -4200,6 +4249,7 @@ export const SandboxManager: ISandboxManager = {
   getLinuxSocksSocketPath,
   waitForNetworkInitialization,
   wrapWithSandbox,
+  wrapWithSandboxMonitored,
   wrapWithSandboxArgv,
   registerCommandNetworkLists,
   unregisterCommandNetworkLists,

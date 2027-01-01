@@ -6,6 +6,7 @@ import {
   startMacOSSandboxLogMonitor,
   type SandboxViolationEvent,
 } from '../../src/sandbox/macos-sandbox-utils.js'
+import { MacOSLogSentinels } from '../../src/sandbox/macos-log-sentinels.js'
 import { encodeSandboxedCommand } from '../../src/sandbox/sandbox-utils.js'
 
 const prefix = 'cat(42) deny(1) file-read-data '
@@ -17,6 +18,7 @@ function replay(
     events: SandboxViolationEvent[],
   ) => void,
   resolveCommandText: (key: string) => string = key => `command ${key}`,
+  sentinels?: MacOSLogSentinels,
 ) {
   const stdout = new PassThrough()
   const child = Object.assign(new EventEmitter(), {
@@ -29,6 +31,7 @@ function replay(
       event => events.push(event),
       { 'command A': ['/ignored'] },
       resolveCommandText,
+      sentinels,
     )
     const args = spawn.mock.calls[0][1] as string[]
     expect(args.slice(-2)).toEqual(['--style', 'ndjson'])
@@ -102,26 +105,36 @@ describe('macOS sandbox log monitor', () => {
     )
   })
 
-  it('delivers interleaved denials through a trailing END in one chunk', () => {
-    replay((stdout, record, events) => {
-      stdout.write(
-        [
-          'Filtering the log data using "composedMessage ENDSWITH[cd] ..."\n',
-          record('A', '/first'),
-          '{"eventMessage":"unrelated log event"}\n',
-          record('A', '/ignored'),
-          record('B', '/ignored'),
-          record('A', '/last'),
-          record('A', '/END'),
-          '{"finished":true}\n',
-        ].join(''),
-      )
-      expect(events.map(e => [e.command, e.line])).toEqual([
-        ['command A', prefix + '/first'],
-        ['command B', prefix + '/ignored'],
-        ['command A', prefix + '/last'],
-        ['command A', prefix + '/END'],
-      ])
-    })
+  it('consumes an early END in the same chunk as interleaved denials', async () => {
+    const sentinels = new MacOSLogSentinels()
+    const end = sentinels.prepareEnd()
+    const other = sentinels.prepareEnd()
+    const tag = end.sentinel.rule.match(/with message "(.+)"/)![1]
+    const eventMessage = `Sandbox: sh(42) deny(1) file-read-metadata ${end.sentinel.path}\n${tag}`
+    replay(
+      (stdout, record, events) => {
+        stdout.write(
+          [
+            'Filtering the log data using "composedMessage ENDSWITH[cd] ..."\n',
+            record('A', '/first'),
+            '{"eventMessage":"unrelated log event"}\n',
+            record('A', '/ignored'),
+            record('B', '/ignored'),
+            record('A', '/last'),
+            JSON.stringify({ eventMessage }) + '\n',
+            '{"finished":true}\n',
+          ].join(''),
+        )
+        expect(events.map(e => [e.command, e.line])).toEqual([
+          ['command A', prefix + '/first'],
+          ['command B', prefix + '/ignored'],
+          ['command A', prefix + '/last'],
+        ])
+      },
+      undefined,
+      sentinels,
+    )
+    expect(await end.waitForEnd()).toBe(true)
+    expect(await other.waitForEnd()).toBe(false)
   })
 })
