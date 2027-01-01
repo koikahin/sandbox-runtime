@@ -2,6 +2,7 @@ import { quote } from '../utils/shell-quote.js'
 import { spawn } from 'child_process'
 import * as fs from 'fs'
 import * as path from 'path'
+import { createInterface } from 'node:readline'
 import { logForDebugging } from '../utils/debug.js'
 import { whichSync } from '../utils/which.js'
 import { buildJavaToolOptions } from './java-proxy-agent.js'
@@ -1757,53 +1758,37 @@ export function startMacOSSandboxLogMonitor(
    *  bytes it arrived as. */
   resolveCommandText: (decodedKey: string) => string,
 ): () => void {
-  // Pre-compile regex patterns for better performance
-  const cmdExtractRegex = /CMD64_(.+?)_END/
-  const sandboxExtractRegex = /Sandbox:\s+(.+)$/
-
-  // Stream and filter kernel logs for all sandbox violations
-  // We can't filter by specific logTag since it's dynamic per command
   const logProcess = spawn('log', [
     'stream',
     '--predicate',
     `(eventMessage ENDSWITH "${sessionSuffix}")`,
     '--style',
-    'compact',
+    'ndjson',
   ])
 
-  logProcess.stdout?.on('data', (data: Buffer) => {
-    const lines = data.toString().split('\n')
+  // Paths can contain newlines and marker-like text. Only the final tag
+  // belongs to the sandbox profile that emitted this event.
+  const tag = new RegExp(`\\nCMD64_([A-Za-z0-9+/=]*)_END_${sessionSuffix}$`)
+  const records = createInterface({ input: logProcess.stdout })
+  records.on('line', line => {
+    // Even in NDJSON mode, log stream prints its predicate as plain text.
+    if (line.startsWith('Filtering the log data using ')) return
 
-    // Get violation and command lines
-    const violationLine = lines.find(
-      line => line.includes('Sandbox:') && line.includes('deny'),
-    )
-    const commandLine = lines.find(line => line.startsWith('CMD64_'))
+    const message: unknown = JSON.parse(line).eventMessage
+    if (typeof message !== 'string') return
 
-    if (!violationLine) return
+    const marker = tag.exec(message)
+    const violationDetails = message
+      .slice(0, marker?.index)
+      .match(/^Sandbox:\s+(.+)$/s)?.[1]
+    if (!violationDetails?.includes('deny')) return
 
-    // Extract violation details
-    const sandboxMatch = violationLine.match(sandboxExtractRegex)
-    if (!sandboxMatch?.[1]) return
+    const encodedCommand = marker?.[1] || undefined
+    const command = encodedCommand
+      ? resolveCommandText(decodeSandboxedCommand(encodedCommand))
+      : undefined
 
-    const violationDetails = sandboxMatch[1]
-
-    // Try to get command
-    let command: string | undefined
-    let encodedCommand: string | undefined
-    if (commandLine) {
-      const cmdMatch = commandLine.match(cmdExtractRegex)
-      encodedCommand = cmdMatch?.[1]
-      if (encodedCommand) {
-        try {
-          command = resolveCommandText(decodeSandboxedCommand(encodedCommand))
-        } catch {
-          // Failed to decode, continue without command
-        }
-      }
-    }
-
-    // Always filter out noisey violations
+    // Always filter out noisy violations
     if (
       violationDetails.includes('mDNSResponder') ||
       violationDetails.includes('mach-lookup com.apple.diagnosticd') ||

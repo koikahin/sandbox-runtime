@@ -8,7 +8,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { isLinux, isMacOS } from './helpers/platform.js'
 
 const cliPath = join(import.meta.dir, '..', 'src', 'cli.ts')
@@ -37,13 +37,15 @@ describe.if(isMacOS || isLinux)('CLI denial logging', () => {
       JSON.stringify({
         network: { mode, allowedDomains: [], deniedDomains: [] },
         filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+        // Bash probes this sysctl on startup, even for `true`.
+        ignoreViolations: { '*': ['sysctl-read kern.iossupportversion'] },
       }),
     )
     const args = ['run', cliPath, '--settings', settingsPath]
     if (output) args.push('--denial-log-file', output)
     return spawnSync(process.execPath, [...args, '--', ...command], {
       encoding: 'utf8',
-      env: { ...process.env, HOME: dir },
+      env: { ...process.env, HOME: dir, TMPDIR: dir },
       timeout: 10000,
     })
   }
@@ -68,19 +70,12 @@ describe.if(isMacOS || isLinux)('CLI denial logging', () => {
     expect(result.stderr).toContain('[Sandbox] Logged ')
   })
 
-  test.if(isMacOS)('creates and reports a temporary log by default', () => {
+  test.if(isMacOS)('stays silent and creates no log for a clean run', () => {
     const result = runCli(['true'], 'unrestricted')
-    const temporaryLog = result.stderr.match(
-      /\[Sandbox\] Denial log: (.+)/,
-    )?.[1]
-    try {
-      expect(result.status).toBe(0)
-      expect(temporaryLog).toContain('srt-denials-')
-      expect(existsSync(temporaryLog!)).toBe(true)
-    } finally {
-      if (temporaryLog)
-        rmSync(dirname(temporaryLog), { recursive: true, force: true })
-    }
+    expect(result.status).toBe(0)
+    expect(result.stderr).not.toContain('[Sandbox] Denial log:')
+    expect(result.stderr).not.toContain('[Sandbox] Logged ')
+    expect(existsSync(join(dir, 'srt-denials'))).toBe(false)
   })
 
   test.if(isMacOS)('captures a denied filesystem access as JSONL', () => {
@@ -89,6 +84,31 @@ describe.if(isMacOS || isLinux)('CLI denial logging', () => {
 
     expect(result.status).toBe(1)
     expect(result.stderr).toContain(`[Sandbox] Denial log: ${logPath}`)
-    expect(readDenials()).toContainEqual(expect.stringContaining(deniedPath))
+    const denials = readDenials()
+    expect(denials).toContainEqual(expect.stringContaining(deniedPath))
+    expect(result.stderr).toContain(`[Sandbox] Logged ${denials.length} denial`)
   })
+
+  test.if(isMacOS)(
+    'reports a log failure once after the command finishes',
+    () => {
+      const result = runCli(
+        [
+          'sh',
+          '-c',
+          'touch "$1" "$2"; echo finished',
+          'sh',
+          join(dir, 'a'),
+          join(dir, 'b'),
+        ],
+        'unrestricted',
+        dir, // Opening a directory as a log file fails.
+      )
+      expect(result.stdout).toContain('finished')
+      expect(result.status).toBe(1)
+      expect(result.stderr.match(/EISDIR/g)).toHaveLength(1)
+      expect(result.stderr).not.toContain('[Sandbox] Denial log:')
+      expect(result.stderr).not.toContain('[Sandbox] Logged ')
+    },
+  )
 })

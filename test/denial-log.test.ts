@@ -1,23 +1,85 @@
 import { describe, expect, it } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { SandboxViolationStore } from '../src/sandbox/sandbox-violation-store.js'
 import { createDenialLog } from '../src/utils/denial-log.js'
 
 describe('denial log', () => {
+  it('shares a temporary directory but creates a separate file per session on demand', () => {
+    const store = new SandboxViolationStore()
+    const first = createDenialLog(store)
+    const second = createDenialLog(store)
+    try {
+      expect(dirname(first.path)).toBe(join(tmpdir(), 'srt-denials'))
+      expect(dirname(second.path)).toBe(dirname(first.path))
+      expect(first.path).not.toBe(second.path)
+      expect(existsSync(first.path)).toBe(false)
+      expect(existsSync(second.path)).toBe(false)
+      store.addViolation({
+        line: 'deny file-read-data /blocked',
+        timestamp: new Date(),
+      })
+      expect(statSync(first.path).mode & 0o777).toBe(0o600)
+      expect(statSync(second.path).mode & 0o777).toBe(0o600)
+    } finally {
+      first.close()
+      second.close()
+      rmSync(first.path, { force: true })
+      rmSync(second.path, { force: true })
+    }
+  })
+
+  it('leaves an existing file untouched until the first new denial', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'srt-denial-existing-'))
+    const output = join(dir, 'denials.jsonl')
+    writeFileSync(output, 'old log', { mode: 0o644 })
+    const store = new SandboxViolationStore()
+    store.addViolation({ line: 'old denial', timestamp: new Date() })
+    try {
+      const clean = createDenialLog(store, output)
+      store.clear()
+      clean.close()
+      expect(readFileSync(output, 'utf8')).toBe('old log')
+
+      const log = createDenialLog(store, output)
+      const timestamp = new Date()
+      store.addViolation({ line: 'new denial', timestamp })
+      log.close()
+      expect(statSync(output).mode & 0o777).toBe(0o600)
+      expect(JSON.parse(readFileSync(output, 'utf8'))).toEqual({
+        timestamp: timestamp.toISOString(),
+        command: null,
+        denial: 'new denial',
+      })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   it('writes every violation exactly once as JSONL', () => {
     const dir = mkdtempSync(join(tmpdir(), 'srt-denial-log-test-'))
     const output = join(dir, 'nested', 'denials.jsonl')
     const store = new SandboxViolationStore()
-    const log = createDenialLog(store, output)
+    const announced: string[] = []
+    const log = createDenialLog(store, output, path => announced.push(path))
 
     try {
+      expect(existsSync(dirname(output))).toBe(false)
+      expect(announced).toEqual([])
       store.addViolation({
         line: 'deny file-read-data /private/secret',
         command: 'cat /private/secret',
         timestamp: new Date('2026-01-02T03:04:05.000Z'),
       })
+      expect(announced).toEqual([output])
       store.addViolation({
         line: 'deny file-write-create /private/output',
         command: 'touch /private/output',
@@ -27,6 +89,7 @@ describe('denial log', () => {
         .trim()
         .split('\n')
         .map(line => JSON.parse(line))
+      expect(announced).toEqual([output])
       expect(log.count).toBe(2)
       expect(statSync(output).mode & 0o777).toBe(0o600)
       expect(records).toEqual([

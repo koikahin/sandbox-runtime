@@ -1351,7 +1351,7 @@ When a sandboxed process attempts to access a restricted resource:
 2. **Logs the violation** (platform-specific mechanisms)
 3. **Notifies the user** (in Claude Code, this triggers a permission prompt)
 
-The CLI always persists the violations SRT detects as newline-delimited JSON. By default it creates a private directory under the operating system's temporary-file location and prints the resulting log path. The OS may clean up that directory automatically. Use `--denial-log-file <path>` when the log needs a specific or durable location:
+On the first denial, the CLI creates a log and prints its path to stderr. At exit it reports the count and path. By default each session gets a separate `srt-denials/denials-<uuid>.jsonl` file under the operating system's temporary directory. A run with no denials prints neither message and leaves any existing log untouched. The first denial overwrites an existing file at a specified path. Use `--denial-log-file <path>` when the log needs a specific or durable location:
 
 ```bash
 srt --settings .srt-settings.json -- npm test

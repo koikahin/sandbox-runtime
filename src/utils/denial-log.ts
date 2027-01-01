@@ -1,9 +1,9 @@
+import { randomUUID } from 'node:crypto'
 import {
   appendFileSync,
   closeSync,
   fchmodSync,
   mkdirSync,
-  mkdtempSync,
   openSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -16,49 +16,49 @@ export interface DenialLog {
   close(): void
 }
 
-/**
- * Stream every violation added to SRT's bounded in-memory store to JSONL.
- * The store notifies synchronously for each addition, so logging the newly
- * added tail preserves events even after the store rotates past 100 entries.
- */
+/** Write new denials as JSONL, opening the file only on the first denial. */
 export function createDenialLog(
   store: SandboxViolationStore,
   requestedPath?: string,
+  onFirstDenial?: (path: string) => void,
 ): DenialLog {
   const logPath = requestedPath
     ? resolve(requestedPath)
-    : join(mkdtempSync(join(tmpdir(), 'srt-denials-')), 'denials.jsonl')
+    : join(tmpdir(), 'srt-denials', `denials-${randomUUID()}.jsonl`)
 
-  mkdirSync(dirname(logPath), { recursive: true })
-  const fd = openSync(logPath, 'w', 0o600)
-  try {
-    fchmodSync(fd, 0o600)
-  } catch (error) {
-    closeSync(fd)
-    throw error
-  }
+  let fd: number | undefined
+  let writeError: unknown
   let totalSeen = store.getTotalCount()
   let count = 0
 
   const unsubscribe = store.subscribe(violations => {
-    // subscribe() also reports the initial snapshot and clear() reports an
-    // empty tail. Each addViolation() delivers exactly one new tail entry.
+    // Only addViolation() increments the total, once per new tail entry.
+    // Skip the initial snapshot and clear() notifications.
     const total = store.getTotalCount()
-    const added = total - totalSeen
-    if (added === 0) return
-
-    for (const violation of violations.slice(-added)) {
-      appendFileSync(
-        fd,
-        `${JSON.stringify({
-          timestamp: violation.timestamp.toISOString(),
-          command: violation.command ?? null,
-          denial: violation.line,
-        })}\n`,
-      )
-      count += 1
-    }
+    if (total === totalSeen) return
     totalSeen = total
+
+    try {
+      if (fd === undefined) {
+        mkdirSync(dirname(logPath), { recursive: true, mode: 0o700 })
+        fd = openSync(logPath, requestedPath ? 'w' : 'wx', 0o600)
+        if (requestedPath) fchmodSync(fd, 0o600)
+      }
+
+      const {
+        timestamp,
+        command = null,
+        line: denial,
+      } = violations[violations.length - 1]
+      appendFileSync(fd, JSON.stringify({ timestamp, command, denial }) + '\n')
+    } catch (error) {
+      // Surface the failure at shutdown without interrupting the command.
+      writeError = error
+      unsubscribe()
+      return
+    }
+    count++
+    if (count === 1) onFirstDenial?.(logPath)
   })
 
   return {
@@ -68,7 +68,8 @@ export function createDenialLog(
     },
     close() {
       unsubscribe()
-      closeSync(fd)
+      if (fd !== undefined) closeSync(fd)
+      if (writeError) throw writeError
     },
   }
 }

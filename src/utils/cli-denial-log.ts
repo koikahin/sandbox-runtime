@@ -17,9 +17,11 @@ export function createCliDenialLog(): {
           // Give the violation monitors time to deliver the command's tail.
           await setTimeout(process.platform === 'darwin' ? 750 : 25)
           log.close()
-          console.error(
-            `[Sandbox] Logged ${log.count} denial${log.count === 1 ? '' : 's'} to ${log.path}`,
-          )
+          if (log.count > 0) {
+            console.error(
+              `[Sandbox] Logged ${log.count} denial${log.count === 1 ? '' : 's'} to ${log.path}`,
+            )
+          }
         }
       } finally {
         await SandboxManager.reset()
@@ -35,8 +37,11 @@ export function createCliDenialLog(): {
 
   return {
     async start(path) {
-      log = createDenialLog(SandboxManager.getSandboxViolationStore(), path)
-      console.error(`[Sandbox] Denial log: ${log.path}`)
+      log = createDenialLog(
+        SandboxManager.getSandboxViolationStore(),
+        path,
+        logPath => console.error(`[Sandbox] Denial log: ${logPath}`),
+      )
       // Give macOS log stream time to install its predicate before spawning.
       if (process.platform === 'darwin') await setTimeout(200)
     },
